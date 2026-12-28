@@ -1,0 +1,13 @@
+# secrets: never commit
+.env
+.env.*
+!.env.example
+
+# local tooling and caches
+.venv/
+__pycache__/
+*.pyc
+.agents/
+.aws/
+.codex/
+*.zip
