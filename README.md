@@ -2,6 +2,10 @@
 
 A chat UI where Groq models answer questions from Wikidata, Wikipedia and Wikimedia Commons, with citations.
 
+<img width="1731" height="982" alt="image" src="https://github.com/user-attachments/assets/85ab18a7-2644-4e6a-bc92-ec1291979e53" />
+<img width="1731" height="982" alt="image" src="https://github.com/user-attachments/assets/d6ea8077-c6f1-4a49-be10-148d2db3f516" />
+
+
 ## Run
 
 ```bash
