@@ -1,7 +1,7 @@
 """Local index of every Wikidata property (~14k), so the model can look up PIDs
 as often as it likes without network calls.
 
-Rebuild:  python -m wikichat.properties
+Rebuild:  python -m wikilm.properties
 """
 import json
 from pathlib import Path

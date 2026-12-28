@@ -1,4 +1,4 @@
-"""WikiChat: a Groq model answering questions from Wikidata, Wikipedia and Wikimedia Commons."""
+"""WikiLM: a Groq model answering questions from Wikidata, Wikipedia and Wikimedia Commons."""
 import asyncio
 from datetime import date
 import json
@@ -83,7 +83,7 @@ the URLs in the results. If something is missing, add at most one short sentence
 research process, the queries or their errors. Be concise and match the user's language."""
 FIXED_TOKENS = tokens(SYSTEM) + tokens(tools.SCHEMAS) + 50
 
-app = FastAPI(title="WikiChat")
+app = FastAPI(title="WikiLM")
 groq = AsyncGroq(api_key=os.getenv("GROQ_API_KEY") or None, max_retries=0, timeout=90)
 limits = Limits(DEFAULT_TPM)
 

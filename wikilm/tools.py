@@ -28,7 +28,7 @@ MAX_ROWS = 60            # SPARQL rows
 CONTACT = os.getenv("WIKIMEDIA_CONTACT", "").strip() or "https://localhost"
 TOKEN = os.getenv("WIKIMEDIA_TOKEN", "").strip()
 HTTP = httpx.AsyncClient(
-    headers={"User-Agent": f"WikiChat/1.0 ({CONTACT})", "Accept-Encoding": "gzip",
+    headers={"User-Agent": f"WikiLM/1.0 ({CONTACT})", "Accept-Encoding": "gzip",
              **({"Authorization": f"Bearer {TOKEN}"} if TOKEN else {})},
     timeout=httpx.Timeout(25, connect=8), follow_redirects=True,
 )
@@ -89,7 +89,7 @@ async def get(url: str, params: dict, ttl: int = 3600) -> dict:
 async def find_property(query: str, datatype: str | None = None, limit: int = 8) -> list:
     """Local lookup over every Wikidata property: no network, call it freely."""
     if not PROPERTIES.load():
-        raise ToolError("Property index missing; run: python -m wikichat.properties")
+        raise ToolError("Property index missing; run: python -m wikilm.properties")
     return PROPERTIES.search(query, min(limit, 20), datatype)
 
 
