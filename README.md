@@ -66,6 +66,29 @@ python -m unittest               # offline tests
 python -m wikilm.recipes         # run every template live; "1/2" or a name runs some of them
 ```
 
+## Benchmark
+
+Tested on a random sample of 50 questions from the [QALD-10](https://github.com/KGQA/QALD_10) test set. 48 finished;
+the other two ran out of Groq quota and are not counted.
+
+| | Correct | Partial | Wrong |
+|---|---|---|---|
+| WikiLM | 33 (69%) | 2 | 13 |
+| `qwen/qwen3.8-27b` alone, no tools | 24 (50%) | 6 | 18 |
+
+- **Scoring.** Gold answers come from running each gold query today. Automatic matching gave 32 and 22 correct; 15 verdicts
+  across both rows were then changed on review, each with a reason in `benchmarks/results/review.json`.
+- **Misses.** In 8 of the 13, WikiLM said it couldn't find the data, often when the data was there. One was a Groq parsing
+  error that it didn't retry. Four were wrong answers, three of them counts or dates.
+- **Limits.** The sample is small, and the comparison is rough: WikiLM starts on `gpt-oss-120b` and falls back to other
+  models, including `qwen3.8-27b`, when it hits rate limits. Median time was 60 seconds per question on a free key.
+
+```bash
+python -m benchmarks.qald10 run --n 50 --data qald_10.json      # the QALD-10 test file; resumes where it stopped
+python -m benchmarks.qald10 baseline --model qwen/qwen3.8-27b   # the same questions, no tools
+python -m benchmarks.qald10 score
+```
+
 ## Groq limits
 
 Free keys allow about 8,000 tokens per minute and 100 requests per day, separately for each model. A request larger than the per-minute limit is rejected, so the usable context is about 8k tokens, not the model's full window. WikiLM handles this as follows:
@@ -89,6 +112,7 @@ Each answer ends with a line showing the tokens used and the requests left today
 - `wikilm/properties.py`, `wikilm/data/properties.json`: property index
 - `wikilm/sparql_examples.py`: SPARQL cookbook
 - `wikilm/static/index.html`: the chat page
+- `benchmarks/`: QALD-10 script, answers and reviewed verdicts
 
 ## License
 
