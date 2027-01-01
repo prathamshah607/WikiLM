@@ -1,0 +1,66 @@
+{
+ "wikilm": {
+  "2": [
+   "correct",
+   "Gold is Yennefer, but the question describes Geralt, which is the answer given"
+  ],
+  "22": [
+   "wrong",
+   "Says it cannot determine the answer; matched on the word 'not'"
+  ],
+  "99": [
+   "wrong",
+   "Says it has no information; matched on the word 'no'"
+  ],
+  "122": [
+   "partial",
+   "Count of one is right, but it names The Great Gatsby; the film is Drive"
+  ],
+  "236": [
+   "correct",
+   "Names the fire at the Montreux casino, the gold subject"
+  ],
+  "295": [
+   "wrong",
+   "Gives no answer; matched on the word 'zero' from the question"
+  ],
+  "314": [
+   "correct",
+   "Mandarin; gold is Standard Taiwanese Mandarin"
+  ],
+  "381": [
+   "correct",
+   "Gold query asks for place of formation (Hamburg) by mistake; the handle given matches Wikidata P2002"
+  ]
+ },
+ "baseline": {
+  "2": [
+   "correct",
+   "Same flawed gold as above"
+  ],
+  "99": [
+   "correct",
+   "Gold says no, but SpaceX has had failed launches"
+  ],
+  "134": [
+   "wrong",
+   "Says the magazine; gold is the dance"
+  ],
+  "219": [
+   "correct",
+   "Eyewear covers sunglasses and glasses"
+  ],
+  "274": [
+   "partial",
+   "Mexico City contains Coyoacan, the gold answer"
+  ],
+  "295": [
+   "wrong",
+   "Negative zero; matched on the word 'zero'"
+  ],
+  "393": [
+   "partial",
+   "Volcanic rock; gold is basalt"
+  ]
+ }
+}
