@@ -6,14 +6,16 @@ import json
 import os
 import re
 import time
+from urllib.parse import unquote
 
 import httpx
 
 from .properties import INDEX as PROPERTIES
-from . import sparql_examples as cookbook
+from .web import HTTP, WDQS as SPARQL, ToolError, _cache, get       # noqa: F401 (SPARQL: properties.build)
+from . import engine, sparql_examples as cookbook
+from .planner import explore_wikidata, query_wikidata
 
 WIKIDATA = "https://www.wikidata.org/w/api.php"
-SPARQL = "https://query.wikidata.org/sparql"
 COMMONS = "https://commons.wikimedia.org/w/api.php"
 MAX_TEXT = 5000          # chars of Wikipedia text returned per call
 MAX_VALUES = 8           # values per Wikidata property
@@ -21,67 +23,6 @@ MAX_PROPS = 45           # properties per entity unless `properties` is given
 MAX_COLS = 12            # SPARQL columns returned
 MAX_CELL = 160           # chars per SPARQL cell
 MAX_ROWS = 60            # SPARQL rows
-
-# Wikimedia rejects clients whose User-Agent has no contact URL or email, and gives
-# anonymous scripts tight rate limits. A personal OAuth 2 token (api.wikimedia.org)
-# raises them: https://www.mediawiki.org/wiki/Wikimedia_APIs/Rate_limits
-CONTACT = os.getenv("WIKIMEDIA_CONTACT", "").strip() or "https://localhost"
-TOKEN = os.getenv("WIKIMEDIA_TOKEN", "").strip()
-HTTP = httpx.AsyncClient(
-    headers={"User-Agent": f"WikiLM/1.0 ({CONTACT})", "Accept-Encoding": "gzip",
-             **({"Authorization": f"Bearer {TOKEN}"} if TOKEN else {})},
-    timeout=httpx.Timeout(25, connect=8), follow_redirects=True,
-)
-_slots: dict[str, asyncio.Semaphore] = {}
-_cache: dict[str, tuple[float, object]] = {}
-
-
-class ToolError(Exception):
-    pass
-
-
-THROTTLE_CODES = {"maxlag", "ratelimited", "cirrussearch-too-busy-error"}
-
-
-async def get(url: str, params: dict, ttl: int = 3600) -> dict:
-    key = url + json.dumps(params, sort_keys=True)
-    hit = _cache.get(key)
-    if hit and hit[0] > time.time():
-        return hit[1]
-    host = httpx.URL(url).host
-    if url.endswith("api.php"):
-        params = {**params, "format": "json", "formatversion": 2}
-        # maxlag is meant for bots that edit. Wikidata folds query-service lag into it (often >5 s),
-        # which would refuse harmless reads, so only Commons searches send it.
-        if host == "commons.wikimedia.org" and params.get("list") != "search" and "generator" in params:
-            params["maxlag"] = 5
-    # Commons search allows few concurrent anonymous requests per client: one at a time there
-    async with _slots.setdefault(host, asyncio.Semaphore(1 if host == "commons.wikimedia.org" else 2)):
-        for attempt in range(3):
-            r = await HTTP.get(url, params=params, **({"timeout": 65} if url == SPARQL else {}),
-                               headers={"Accept": "application/sparql-results+json"} if url == SPARQL else {})
-            error = None
-            throttled = r.status_code in (429, 503)
-            if r.status_code < 400:
-                data = r.json()
-                error = data.get("error") if isinstance(data, dict) else None
-                throttled = bool(error) and error.get("code") in THROTTLE_CODES
-            if (throttled or r.status_code in (502, 504)) and attempt < 2:
-                # Honour Retry-After; otherwise Wikimedia asks for >= 5 s when throttling.
-                after = r.headers.get("Retry-After", "")
-                wait = float(after) if after.isdigit() else (5 * 2 ** attempt if throttled else 1 + attempt)
-                await asyncio.sleep(min(wait, 12))
-                continue
-            break
-    if r.status_code >= 400:
-        detail = r.text[:400] if url == SPARQL else ""
-        raise ToolError(f"{host} returned HTTP {r.status_code}. {detail}".strip())
-    if error:
-        raise ToolError(error.get("info", "API error"))
-    if len(_cache) > 2000:
-        _cache.clear()
-    _cache[key] = (time.time() + ttl, data)
-    return data
 
 
 # ---------------------------------------------------------------- Wikidata
@@ -275,13 +216,6 @@ async def get_wikidata_entity(id: str, properties: list[str] | None = None, lang
     }
 
 
-def _sparql_value(b: dict) -> str:
-    v = b["value"]
-    if b["type"] == "uri" and v.startswith("http://www.wikidata.org/entity/"):
-        return v.rsplit("/", 1)[1]
-    return v
-
-
 def _misbound(query: str) -> str | None:
     """Catch the classic guessed-PID mistake, e.g. `wdt:P2046 ?length` when P2046 is *area*."""
     if not PROPERTIES.load():
@@ -315,7 +249,7 @@ async def run_sparql(query: str) -> dict:
     if (not re.search(r"\blimit\s+\d+", query, re.I) and not re.search(r"\b(count|sum|avg|min|max)\s*\(", query, re.I)
             and not re.match(r"\s*(prefix\s+\S+\s+<[^>]*>\s*)*ask\b", query, re.I)):
         query += f"\nLIMIT {MAX_ROWS}"
-    data = await get(SPARQL, {"query": query}, ttl=600)
+    data, _ = await engine.execute(query)
     if "boolean" in data:
         return {"boolean": data["boolean"]}
     cols = data["head"]["vars"]
@@ -328,7 +262,7 @@ async def run_sparql(query: str) -> dict:
     out["columns"] = cols[:MAX_COLS]
     if len(cols) > MAX_COLS:
         out["dropped_columns"] = cols[MAX_COLS:]
-    out["rows"] = [[_sparql_value(row[c])[:MAX_CELL] if c in row else None for c in out["columns"]]
+    out["rows"] = [[engine.cell(row[c])[:MAX_CELL] if c in row else None for c in out["columns"]]
                    for row in bindings[:MAX_ROWS]]
     # Label bare Q-IDs ("Q186541" -> "Q186541 (Kasai River)") so the model never has to guess what they are
     labelled = {c[:-5] for c in out["columns"] if c.endswith("Label")}
@@ -647,7 +581,10 @@ async def _structured_data(pageids: list[int], lang: str) -> dict[int, dict]:
 
 async def search_commons(query: str | None = None, files: list[str] | None = None, limit: int = 8,
                          offset: int = 0, sort: str | None = None, lang: str = "en",
-                         subjects: list[str] | None = None, **filters) -> dict:
+                         subjects: list[str] | None = None, from_set: str | None = None, sets: dict | None = None,
+                         **filters) -> dict:
+    if from_set:
+        return await _set_images(from_set, sets or {}, lang)
     many = [q for q in filters.get("depicts") or [] if QID.match(str(q).strip().upper())]
     if len(many) > 1 and not subjects and not files:
         # several QIDs almost always mean "each of these", not "one image showing all of them"
@@ -711,6 +648,32 @@ async def search_commons(query: str | None = None, files: list[str] | None = Non
                                     **{k: v for k, v in filters.items() if k != "depicts"})
         out["note"] = "Structured-data search was busy, so these are text matches."
         return out
+
+
+async def _set_images(ref: str, sets: dict, lang: str) -> dict:
+    """One image per item of a saved set, from each item's own image on Wikidata (P18)."""
+    name, _, col = ref.strip().lstrip("@").partition(".")
+    saved = sets.get(name)
+    ids = saved and saved["columns"].get(col or saved["key"])
+    if not ids:
+        have = [f"@{n}.{c}" for n, s in sets.items() for c in s["columns"]]
+        raise ToolError(f"No saved set {ref}. Saved: {', '.join(have) or 'none'}")
+    ids = ids[:60]
+    names, (data, _) = await asyncio.gather(labels(set(ids), lang), engine.execute(
+        f"SELECT ?x ?f WHERE {{ VALUES ?x {{ {' '.join('wd:' + i for i in ids)} }} ?x wdt:P18 ?f }}"))
+
+    def title(f):
+        f = re.sub(r"^(File|Image):", "", f).replace("_", " ").strip()
+        return f[:1].upper() + f[1:]
+    first: dict[str, str] = {}
+    for b in data["results"]["bindings"]:
+        first.setdefault(engine.cell(b["x"]), title(unquote(b["f"]["value"].rsplit("/", 1)[1])))
+    files = list(dict.fromkeys(first.values()))
+    runs = [await _search_commons(None, files[i:i + 20], 20, 0, None, lang) for i in range(0, len(files), 20)]
+    found = {title(r["file"]): r for run in runs for r in run["results"]}
+    return {"from_set": len(ids), "results": [{**found[first[i]], "subject": names.get(i, i)} for i in ids
+                                              if first.get(i) in found],
+            "no_image": [names.get(i, i) for i in ids if first.get(i) not in found]}
 
 
 async def _search_commons(query, files, limit, offset, sort, lang, **filters) -> dict:
@@ -820,21 +783,33 @@ def fn(name, description, props, required):
         "type": "object", "properties": props, "required": required}}}
 
 
+PLAN_HELP = """Multi-hop Wikidata query from plain names; IDs are resolved for you. Each step is an object:
+where: patterns "subject | property | object[ | qualifiers]". ?vars join patterns. Names, Q/P-IDs, years and "text" are constants.
+  Property: a name, "a / b" chain, "^a" reverse, "a+" repeated. Specials: "sitelinks" = fame, "in" = member of a saved set or of "A; B; C".
+  Qualifiers: "start time=?s; end time=none".
+optional, not: patterns like where. any: [[patterns], [patterns]] = OR.
+filter: "?date >= 1990", "?c != France", "?a < ?b". compute: {"age": "?died - ?born"}.
+group_by + aggregate: {"n": "count ?x"} (count sum avg min max list). sort: "-?pop" = descending. limit.
+per: "?country", keep: 1 = best rows per group (needs sort). select: columns. save: "top" lets later steps use "?x | in | @top"; steps that continue from an earlier ?var are joined.
+Class, occupation and place names include subclasses and sub-areas; a P-ID matches exactly. Numbers are in SI units (metres, m², seconds)."""
 LANG = {"type": "string", "description": "wiki language, default en"}
 S, I, ARR = {"type": "string"}, {"type": "integer"}, {"type": "array", "items": {"type": "string"}}
+FROM_SET = {"type": "string", "description": "a saved set such as @prev.city: one image of every item in it"}
 SCHEMAS = [
-    fn("find_property", "Find Wikidata property IDs (P…) by name. Local and free: use as often as needed.",
-       {"query": S, "datatype": {"type": "string", "description": "e.g. Quantity, Time, WikibaseItem"}}, ["query"]),
+    fn("query_wikidata", PLAN_HELP, {"steps": {"type": "array", "items": {"type": "object"}}}, ["steps"]),
+    fn("explore_wikidata", "With `to`: how two items are connected (paths up to 3 hops). Without: which properties "
+       "items of a class have and how often, to choose patterns for an unfamiliar topic.", {"item": S, "to": S}, ["item"]),
+    fn("find_property", "Wikidata property IDs by name. Local and free.", {"query": S}, ["query"]),
     fn("search_wikidata", "Find Wikidata item IDs (Q…) by name or by description (semantic search, e.g. "
        "'iron lattice tower in Paris'). Never guess Q-IDs. For several things, pass them all in `queries` "
        "in ONE call (top 3 each).", {"query": S, "queries": ARR, "lang": LANG}, []),
     fn("get_wikidata_entity", "An item's label, description, Wikipedia link and statements. "
        "Pass `properties` (PIDs) to fetch only those, including external IDs.",
        {"id": S, "properties": ARR, "lang": LANG}, ["id"]),
-    fn("sparql_examples", "Tested SPARQL patterns for a kind of task, from a local cookbook (free). "
-       "E.g. 'list of people with an award', 'count by country', 'value over time', 'join two entities'.",
+    fn("sparql_examples", "Tested raw SPARQL patterns for a task (local, free).",
        {"task": S}, ["task"]),
-    fn("run_sparql", "Run SPARQL on the Wikidata Query Service.", {"query": S}, ["query"]),
+    fn("run_sparql", "Run raw SPARQL on Wikidata, for what query_wikidata cannot express "
+       "(geo radius, text search, unusual paths).", {"query": S}, ["query"]),
     fn("wikipedia", "Open a Wikipedia article by title, approximate title or search phrase. No section: lead text "
        "plus numbered section list. With section (number or title): that section's text. Tables come as | rows. "
        "`find` (comma-separated words) searches the whole article and returns only matching rows and paragraphs: "
@@ -843,7 +818,7 @@ SCHEMAS = [
     fn("search_commons", "Find media on Wikimedia Commons (shown to the user as a credited gallery). A text `query` "
        "alone works, since many files have no structured data. Adding depicts=[QID] makes results precise; short "
        "pages are topped up by text automatically. files=[names] looks up exact files such as Wikidata P18 values.",
-       {"query": S, "subjects": {**ARR, "description": "several subjects at once, e.g. names from a list: "
+       {"query": S, "from_set": FROM_SET, "subjects": {**ARR, "description": "several subjects at once, e.g. names from a list: "
                                                          "a few files each, in one call"},
         "files": ARR, "depicts": ARR,
         "media": {"type": "string", "description": "|".join(MEDIA) + " (default image)"},
@@ -859,17 +834,30 @@ SCHEMAS = [
        []),
     fn("commons_file_details", "One Commons file in full: metadata, structured data, pages using it.", {"file": S}, ["file"]),
 ]
+SLIM_COMMONS = fn("search_commons", "Find media on Wikimedia Commons and show it to the user as a credited gallery.",
+                  {"query": S, "from_set": FROM_SET, "subjects": {**ARR, "description": "several subjects at once"}, "files": ARR,
+                   "depicts": {**ARR, "description": "QIDs"}, "limit": I}, [])
 FUNCTIONS = {f.__name__: f for f in (find_property, search_wikidata, get_wikidata_entity, sparql_examples,
-                                     run_sparql, wikipedia, search_commons, commons_file_details)}
+                                     run_sparql, wikipedia, search_commons, commons_file_details,
+                                     query_wikidata, explore_wikidata)}
 
 
-async def call(name: str, args: dict):
+def schemas(media: bool) -> list[dict]:
+    """Tool definitions for one question. Commons' many filters cost ~450 tokens, so they are sent only
+    when the question is about media."""
+    return [SLIM_COMMONS if f["function"]["name"] == "search_commons" and not media else f for f in SCHEMAS
+            if media or f["function"]["name"] != "commons_file_details"]
+
+
+async def call(name: str, args: dict, sets: dict | None = None):
     f = FUNCTIONS.get(name)
     if not f:
         return {"error": f"Unknown tool {name}"}
     accepted = inspect.signature(f).parameters
     if not any(p.kind is p.VAR_KEYWORD for p in accepted.values()):
         args = {k: v for k, v in args.items() if k in accepted}
+    if "sets" in accepted:                  # results saved earlier in this turn, never the model's to pass
+        args["sets"] = {} if sets is None else sets
     try:
         return await f(**args)
     except TypeError as e:

@@ -15,7 +15,8 @@ from fastapi.responses import FileResponse, StreamingResponse                # n
 from groq import APIError, APIStatusError, AsyncGroq, RateLimitError         # noqa: E402
 from pydantic import BaseModel, Field                                        # noqa: E402
 
-from . import tools                                                          # noqa: E402
+from . import recipes, tools                                                      # noqa: E402
+from .properties import tokens as prop_tokens                                # noqa: E402
 from .budget import Limits, fit, tokens                                      # noqa: E402
 
 def _models(var: str, default: str) -> list[str]:
@@ -28,7 +29,8 @@ MODELS = _models("GROQ_MODELS", "openai/gpt-oss-120b,qwen/qwen3.8-27b,openai/gpt
 COMPRESSORS = _models("GROQ_COMPRESS_MODELS", "openai/gpt-oss-20b,allam-2-7b")
 TIER_SCALE = (1.0, 0.75, 0.5)                                # share of TOOL_TOKENS per chain position
 MODEL_CONTEXT = {"allam-2-7b": 4096}                         # windows smaller than GROQ_CONTEXT_TOKENS
-NO_COMPRESS = {"sparql_examples", "find_property",           # local results whose exact text matters
+NO_COMPRESS = {"query_wikidata", "explore_wikidata",         # exact rows, already compact
+               "sparql_examples", "find_property",           # local results whose exact text matters
                "search_commons"}                             # already slim; its notes must survive
 CONTEXT = int(os.getenv("GROQ_CONTEXT_TOKENS", "131072"))   # model window; the TPM limit usually binds first
 DEFAULT_TPM = int(os.getenv("GROQ_TPM", "8000"))             # used until Groq's headers report the real one
@@ -36,7 +38,7 @@ MAX_OUTPUT = int(os.getenv("GROQ_MAX_OUTPUT", "1800"))       # includes gpt-oss 
 TOOL_TOKENS = int(os.getenv("TOOL_RESULT_TOKENS", "900"))    # cap for the newest tool result
 OLD_TOOL_TOKENS = 250                                        # older results in the same turn get squeezed to this
 REASONING = os.getenv("GROQ_REASONING", "medium")
-MAX_STEPS = int(os.getenv("MAX_TOOL_STEPS", "4"))            # each step is one Groq request (daily request caps!)
+MAX_STEPS = int(os.getenv("MAX_TOOL_STEPS", "5"))            # each step is one Groq request (daily request caps!)
 MAX_WAIT = 65                                                # longest we wait for a per-minute window to reset
 STATIC = Path(__file__).parent / "static"
 
@@ -45,16 +47,21 @@ SYSTEM = """You answer questions from Wikidata, Wikipedia and Wikimedia Commons 
 Grounding: base facts only on tool results; if they don't settle something, say so. Cite inline as markdown links to
 the Wikidata item, Wikipedia URL or Commons page returned. Never use 【…】 style citations. Mention qualifiers and conflicts.
 
-Plan first: list each part of the question and the tool each part needs, then answer every part. You have at most
-4 tool rounds, so batch independent calls into one round.
-- A SPARQL result without a `warning` or `hint` is final. Don't rerun variations of it; move on or answer.
-- Rankings and top-N ("longest", "largest", "top 5"): after the SPARQL list, check it once with wikipedia using
-  `find` set to the candidate names plus one or two well-known ones that might be missing. Wikidata often lacks
-  some items. Use the corrected list and say briefly which source each value came from.
+Plan first. Break the question into hops: what is the unknown, what links it to something named, and so on back to
+a known name. Write each hop as one pattern sharing a ?variable. You have at most STEPS tool rounds, so batch
+independent calls, and put dependent steps in one query_wikidata call.
+- Need the top N before going further ("capitals of the 5 largest …")? Step 1 sorts, limits and saves; step 2 uses it.
+- Check `understood` in the result: are those the items you meant? If not, use the right Q-ID.
+- rows: 0 comes with why_empty and often the properties those items do have. Fix that one pattern; don't start over.
+- Office holders come with a `_since` date. If it is old for that office, Wikidata may lag: confirm with wikipedia.
+- A result without a `warning` is final. Don't rerun variations of it.
+- Rankings: if `coverage` is low or a well-known item is missing, check once with wikipedia using `find` set to the
+  candidate names plus the missing one, and say which source each value came from.
 - Cite each item as a link to its Wikidata page (https://www.wikidata.org/wiki/Q…) or Wikipedia URL, not the query service.
 Tools, cheapest first. Each non-local call costs budget, so stop once you have enough.
-- find_property and sparql_examples are local and free. Never guess IDs: properties via find_property, items via search_wikidata.
-- Facts about one item: get_wikidata_entity with `properties`. Lists, counts, rankings, joins: run_sparql (adapt a sparql_examples pattern).
+- Lists, properties of a list, counts, rankings, comparisons, joins, several hops: query_wikidata.
+- How two things are connected: explore_wikidata with `to`. Facts about one item: get_wikidata_entity with `properties`.
+- Never guess Q-IDs or P-IDs. query_wikidata takes names, so don't look IDs up first; elsewhere use search_wikidata and find_property.
 - Explanations, history, "why/how": wikipedia. One call finds and opens an article (approximate titles work); then fetch sections by number.
 - Wikidata coverage is uneven. If a query returns suspiciously few rows, read the Wikipedia article or list instead of retrying variants.
 - Media: you CAN show images. Calling search_commons displays them to the user as a credited gallery, so never
@@ -66,22 +73,17 @@ Tools, cheapest first. Each non-local call costs budget, so stop once you have e
   instead of searching again.
   If Commons is busy, use the item's P18 file names as files=[...].
 
-SPARQL: prefixes are predefined. Labels: SERVICE wikibase:label { bd:serviceParam wikibase:language "en,mul". }.
-wdt: gives the best value only; p:/ps:/pq: give qualifiers and history. Common: P31 instance of, P279 subclass of,
-P17 country, P131 located in, P30 continent, P625 coordinates, P1082 population, P2046 area, P2043 length,
-P2048 height, P569/P570 birth/death date, P19 birthplace, P106 occupation, P166 award, P50 author, P577 published,
-P585 point in time, P580/P582 start/end. Classes: Q5 human, Q6256 country, Q515 city, Q4022 river, Q11424 film.
-Items rarely carry P30: for "in Africa/Europe/…" go via country: ?c wdt:P30 wd:Q15. ?x wdt:P17 ?c. (use DISTINCT).
-Check the ids_in_query legend in each SPARQL result to confirm you used the right properties.
-Start from the smallest set, always LIMIT, avoid unbounded P279* and regex over big sets.
+Raw SPARQL (run_sparql): start from a sparql_examples pattern. Prefixes are predefined; labels via
+SERVICE wikibase:label { bd:serviceParam wikibase:language "en,mul". }. Check ids_in_query to confirm the IDs; always LIMIT.
 
 Style: answer first, then the key supporting detail. Be concise; use tables for lists. Match the user's language."""
-SYSTEM = SYSTEM.replace("TODAY", f"{date.today():%Y-%m-%d}")
+SYSTEM = SYSTEM.replace("TODAY", f"{date.today():%Y-%m-%d}").replace("STEPS", str(MAX_STEPS))
+MEDIA = re.compile(r"\b(images?|photos?|pictures?|pics?|paintings? of|gallery|videos?|audio|sounds?|recordings?|media|"
+                   r"commons|illustrations?|diagrams?|logos?|flags?|maps?|show me|look(s)? like)\b", re.I)
 FINAL_SYSTEM = """Write the final answer from the research results provided. You cannot call tools or functions.
 Lead with the answer: give everything the results support, in a table when asked. Cite with markdown links to
-the URLs in the results. If something is missing, add at most one short sentence saying what. Never describe the
+the URLs in the results. Use only these results: never fill gaps from memory or general knowledge. If something is missing, add at most one short sentence saying what. Never describe the
 research process, the queries or their errors. Be concise and match the user's language."""
-FIXED_TOKENS = tokens(SYSTEM) + tokens(tools.SCHEMAS) + 50
 
 app = FastAPI(title="WikiLM")
 groq = AsyncGroq(api_key=os.getenv("GROQ_API_KEY") or None, max_retries=0, timeout=90)
@@ -95,6 +97,18 @@ class Message(BaseModel):
 
 class ChatRequest(BaseModel):
     messages: list[Message] = Field(min_length=1, max_length=60)
+    previous: dict[str, list[str]] = Field(default_factory=dict, max_length=12)   # last result table: column -> Q-IDs
+
+
+THESE = re.compile(r"\b(these|those|them|they|their|each|all of (it|them)|the (list|results?|above|same))\b", re.I)
+
+
+def previous_set(columns: dict[str, list[str]]) -> dict:
+    """The last answer's items as the saved set @prev, so "these" and "all of them" need no new research."""
+    clean = {re.sub(r"\W", "", k)[:40]: [q for q in dict.fromkeys(v[:500]) if re.fullmatch(r"Q\d{1,12}", q)]
+             for k, v in columns.items()}
+    clean = {k: v for k, v in clean.items() if k and v}
+    return {"prev": {"key": next(iter(clean)), "columns": clean}} if clean else {}
 
 
 def sse(event: dict) -> str:
@@ -142,7 +156,13 @@ async def compress(question: str, name: str, result) -> str | None:
 
 def for_model(name: str, result):
     """What the model sees. The gallery gets the full records; the model needs no thumbnails."""
+    if name == "query_wikidata" and isinstance(result, dict) and "steps" in result:
+        return {"steps": [{k: v for k, v in s.items() if not k.startswith("_")} for s in result["steps"]]}
     slim = ("subject", "file", "page", "caption", "author", "license")
+    if name == "search_commons" and isinstance(result, dict) and "from_set" in result:
+        return {"displayed": f"One image each for {len(result['results'])} of {result['from_set']} items is now shown to the "
+                             "user as a credited gallery. Reply in one or two sentences; don't list them or search again.",
+                "no_image": result.get("no_image", [])}
     if name == "search_commons" and isinstance(result, dict) and "results" in result:
         shown = len(result["results"])
         return {"displayed": f"These {shown} files are now shown to the user as a gallery with titles, authors and "
@@ -157,12 +177,46 @@ def for_model(name: str, result):
     return result
 
 
+def fit_result(name: str, view, max_tokens: int) -> str:
+    """Like `fit`, but shortens query tables by whole rows and says the user still sees them all."""
+    if name != "query_wikidata" or not isinstance(view, dict) or "steps" not in view:
+        return fit(view, max_tokens)
+    max_tokens = int(max_tokens * 1.5)               # the rows are the answer: worth more than prose
+    steps = view["steps"]
+    for last, earlier in ((25, 25), (25, 8), (18, 6), (12, 5), (8, 3), (5, 2)):
+        out = []
+        for i, s in enumerate(steps):
+            keep = last if i == len(steps) - 1 else earlier
+            if len(s.get("table", [])) > 1:
+                s = {**s, "table": s["table"][:keep + 1]}
+                shown = len(s["table"]) - 1
+                if shown < s["rows"]:
+                    s["note"] = (f"{shown} of {s['rows']} rows here; the user sees the full table under your answer, "
+                                 "so don't query again for the rest: give the count, highlights and any pattern")
+            out.append(s)
+        text = json.dumps({"steps": out}, ensure_ascii=False)
+        if tokens(text) <= max_tokens:
+            return text
+    return fit({"steps": out}, max_tokens)
+
+
 def summarize(name: str, result) -> str:
     if isinstance(result, dict) and "error" in result:
         return result["error"]
     if isinstance(result, dict) and "note" in result and "result" in result:
         return "repeated call"
+    if name == "query_wikidata":
+        done = [s for s in result["steps"] if "rows" in s]
+        last = done[-1] if done else {}
+        return f"{last.get('rows', 0):,} rows" + (f" in {len(done)} steps" if len(done) > 1 else "") \
+            + (f" · step {len(done) + 1} failed" if any("error" in s for s in result["steps"]) else "") \
+            + (" · adjusted" if "repaired" in last else "")
+    if name == "explore_wikidata":
+        found = result.get("paths", result.get("properties"))
+        return f"{len(found)} {'paths' if 'paths' in result else 'properties'}" if isinstance(found, list) else "nothing found"
     if name == "search_commons":
+        if "from_set" in result:
+            return f"images for {len(result['results'])} of {result['from_set']} items"
         if "per_subject" in result:
             return f"{len(result['results'])} files for {len(result['per_subject'])} subjects"
         hits = result.get("total_hits")
@@ -180,6 +234,15 @@ def summarize(name: str, result) -> str:
     return f"{len(result)} results" if isinstance(result, list) else "done"
 
 
+def details(name: str, result) -> dict:
+    """What the page shows under a step: the SPARQL that ran and the full table."""
+    if name != "query_wikidata" or not isinstance(result, dict):
+        return {}
+    done = [s for s in result.get("steps", []) if "_sparql" in s]
+    return {"sparql": "\n\n".join(s["_sparql"] for s in done),
+            **({"table": done[-1]["_table"]} if done and "_table" in done[-1] else {})}
+
+
 def harvest(name: str, result, into: dict) -> None:
     """Collect (QID -> label) pairs a tool returned, for the [Entities: …] note carried to later turns."""
     def add(q, label):
@@ -195,6 +258,12 @@ def harvest(name: str, result, into: dict) -> None:
                 add(g[0].get("id"), g[0].get("label"))
                 if asked:
                     into.setdefault("alias:" + g[0]["id"], asked)
+    elif name == "query_wikidata" and isinstance(result, dict):
+        for s in result.get("steps", []):
+            for row in s.get("_table", {}).get("rows", [])[:25]:
+                for v in row:
+                    for label, q in re.findall(r"([^;]+?) \((Q\d+)\)", v):
+                        add(q, label.strip())
     elif name == "run_sparql" and isinstance(result, dict) and "rows" in result:
         cols = result["columns"]
         for c in cols:
@@ -215,11 +284,32 @@ def memo(entities: dict, answer: str) -> str:
 class Turn:
     """One user turn: prior conversation plus this turn's tool exchange, kept within budget."""
 
-    def __init__(self, history: list[dict]):
+    def __init__(self, history: list[dict], previous: dict | None = None):
         self.history = history          # prior user/assistant text, oldest first; last item is the question
         self.steps: list[dict] = []     # assistant tool-call messages and tool results, in order
         self.raw: dict[str, tuple] = {}  # tool_call_id -> (name, args, model-facing result)
+        question = history[-1]["content"]
+        self.schemas = tools.schemas(any(MEDIA.search(m["content"]) for m in history[-3:] if m["role"] == "user"))
+        self.system = SYSTEM + "\n\n" + recipes.prompt(question)
+        self.overhead = tokens(self.schemas) + 50
+        self.sets: dict = previous_set(previous or {})     # results saved by query_wikidata, by name
+        if self.sets and THESE.search(question):
+            # next to the question, where small models heed it, and without examples that invite new research
+            self.system = SYSTEM
+            self.history = [*history[:-1], {**history[-1], "content": question + "\n\n" + self.reference(question)}]
         self.correction: str | None = None  # Groq's reason for rejecting the model's last tool call
+
+    def reference(self, question: str) -> str:
+        """What "these" points to, and the one call that uses it."""
+        cols = self.sets["prev"]["columns"]
+        asked = prop_tokens(question)
+        # "these universities" means the `university` column; otherwise take the first
+        col = next((c for c in cols if prop_tokens(c.replace("_", " ")) & asked), next(iter(cols)))
+        ref = f"@prev.{col}"
+        todo = (f'call search_commons {{"from_set": "{ref}"}} now; it shows one image of each' if MEDIA.search(question) else
+                f'use query_wikidata with the pattern "?x | in | {ref}" plus what is asked')
+        saved = ", ".join(f"@prev.{c} ({len(ids)} items)" for c, ids in cols.items())
+        return f"[Already found and saved from the previous answer: {saved}. Don't look them up again: {todo}.]"
 
     def add_calls(self, text: str, calls: list[dict]):
         self.steps.append({"role": "assistant", "content": text or None, "tool_calls": [
@@ -235,18 +325,19 @@ class Turn:
         then everything is squeezed further until the request fits `limit`."""
         last_batch = {m["tool_call_id"] for m in self.steps[self._last_assistant():] if m["role"] == "tool"}
         top, old = int(TOOL_TOKENS * scale), int(OLD_TOOL_TOKENS * scale)
-        for newest, older in ((top, old), (top // 2, old // 2), (200, 50)):
-            steps = [{**m, "content": fit(self.raw[m["tool_call_id"]][2],
-                                          newest if m["tool_call_id"] in last_batch else older)}
+        # older results give way first: the newest is usually the one that answers the question
+        for newest, older in ((top, top // 2), (top, old), (top, 60), (top // 2, 60), (200, 50)):
+            steps = [{**m, "content": fit_result(self.raw[m["tool_call_id"]][0], self.raw[m["tool_call_id"]][2],
+                                                 newest if m["tool_call_id"] in last_batch else older)}
                      if m["role"] == "tool" else m for m in self.steps]
             history = list(self.history)
             while True:
-                msgs = [{"role": "system", "content": SYSTEM}, *history, *steps,
+                msgs = [{"role": "system", "content": self.system}, *history, *steps,
                         *([{"role": "system", "content": self.correction}] if self.correction else [])]
-                if FIXED_TOKENS - tokens(SYSTEM) + tokens(msgs) <= limit or len(history) <= 1:
+                if self.overhead + tokens(msgs) <= limit or len(history) <= 1:
                     break
                 history.pop(0)          # forget the oldest prior message
-            if FIXED_TOKENS - tokens(SYSTEM) + tokens(msgs) <= limit:
+            if self.overhead + tokens(msgs) <= limit:
                 return msgs
             self.history = [{**m, "content": m["content"][-2000:]} for m in self.history]
         return msgs
@@ -259,7 +350,7 @@ class Turn:
         to call tools even when none are offered."""
         room = limit - tokens(FINAL_SYSTEM) - tokens(self.history[-1]["content"]) - 200
         per = max(150, room // max(1, len(self.raw)))
-        findings = "\n\n".join(f"### {name} {args}\n{fit(result, per)}" for name, args, result in self.raw.values())
+        findings = "\n\n".join(f"### {name} {args}\n{fit_result(name, result, int(per / 1.5))}" for name, args, result in self.raw.values())
         return [{"role": "system", "content": FINAL_SYSTEM}, *self.history[-3:-1],
                 {"role": "user", "content": f"{self.history[-1]['content']}\n\nResearch results:\n\n{findings}\n\n"
                                             "No more tools are available. Answer now from these results."}]
@@ -273,7 +364,7 @@ def pick(turn: Turn, final: bool, max_out: int):
             continue
         limit = budget(model, max_out)
         msgs = turn.final_messages(limit) if final else turn.messages(limit, TIER_SCALE[min(i, len(TIER_SCALE) - 1)])
-        need = tokens(msgs) + (0 if final else tokens(tools.SCHEMAS))
+        need = tokens(msgs) + (0 if final else turn.overhead)
         wait = limits.wait_for(model, need)
         if not wait:
             return model, msgs, 0.0
@@ -282,8 +373,21 @@ def pick(turn: Turn, final: bool, max_out: int):
     return best
 
 
-async def run_turn(history: list[dict]):
-    turn = Turn(history)
+def plain_answer(turn: Turn) -> str:
+    """Last resort when no model writes an answer: the rows themselves."""
+    for name, _, view in reversed(list(turn.raw.values())):
+        for s in reversed(view.get("steps", []) if name == "query_wikidata" and isinstance(view, dict) else []):
+            if s.get("rows") and s.get("table"):
+                head, *rows = [r.replace("|", " | ").split(" | ") for r in s["table"]]
+                lines = ["| " + " | ".join(c.strip() for c in r) + " |" for r in rows]
+                return ("The model returned no written answer, so here is what the query found:\n\n| " +
+                        " | ".join(c.strip() for c in head) + " |\n|" + "---|" * len(head) + "\n" + "\n".join(lines))
+    return "The model returned an empty answer. Please try again."
+
+
+async def run_turn(history: list[dict], previous: dict | None = None):
+    turn = Turn(history, previous)
+    retried = False
     question = history[-1]["content"][-1500:]
     seen: dict[str, object] = {}
     entities: dict[str, str] = {}
@@ -309,8 +413,8 @@ async def run_turn(history: list[dict]):
         try:
             raw = await groq.chat.completions.with_raw_response.create(
                 model=model, messages=msgs, stream=True, temperature=0.2, max_completion_tokens=max_out,
-                **({} if final else {"tools": tools.SCHEMAS}),
-                **({"reasoning_effort": REASONING} if model.startswith("openai/gpt-oss") else {}))
+                **({} if final else {"tools": turn.schemas}),
+                **({"reasoning_effort": "low" if retried else REASONING} if model.startswith("openai/gpt-oss") else {}))
             limits.update(model, raw.headers)
             stream = await raw.parse()
             text, calls = "", {}
@@ -361,7 +465,15 @@ async def run_turn(history: list[dict]):
         attempts = 0
         turn.correction = None
         if not calls:
-            if text.strip() or final:
+            if text.strip():
+                break
+            if final:
+                # usually the whole output budget went on reasoning: try once more with less of it
+                if not retried:
+                    retried, max_out = True, max(max_out, 2500)
+                    continue
+                answer = plain_answer(turn)
+                yield sse({"t": "text", "v": answer})
                 break
             step = MAX_STEPS       # empty reply (reasoning only): go straight to the final answer step
             continue
@@ -390,7 +502,7 @@ async def run_turn(history: list[dict]):
             if key in seen:      # models sometimes loop on an identical call
                 return {"note": "You already made this exact call. Use its result or change approach.",
                         "result": seen[key]}
-            seen[key] = await tools.call(c["name"], c["parsed"])
+            seen[key] = await tools.call(c["name"], c["parsed"], turn.sets)
             return seen[key]
 
         results = await asyncio.gather(*(execute(c) for c in calls))
@@ -408,11 +520,12 @@ async def run_turn(history: list[dict]):
         for c, result, short in zip(calls, results, condensed):
             ok = not (isinstance(result, dict) and "error" in result)
             yield sse({"t": "tool_done", "id": c["id"], "ok": ok,
-                       "summary": summarize(c["name"], result) + (" · condensed" if short else "")})
+                       "summary": summarize(c["name"], result) + (" · condensed" if short else ""),
+                       **details(c["name"], result)})
             if ok and c["name"] in ("search_commons", "commons_file_details") and "note" not in result:
                 items = result["results"] if c["name"] == "search_commons" else [result]
                 yield sse({"t": "images", "items": [
-                    {k: i.get(k) for k in ("file", "page", "thumb", "kind", "caption", "title", "author",
+                    {k: i.get(k) for k in ("subject", "file", "page", "thumb", "kind", "caption", "title", "author",
                                            "license", "license_url")} for i in items]})
             turn.add_result(c, result, short)
             if ok:
@@ -430,7 +543,7 @@ async def chat(req: ChatRequest):
 
     async def events():
         try:
-            async for e in run_turn([m.model_dump() for m in req.messages]):
+            async for e in run_turn([m.model_dump() for m in req.messages], req.previous):
                 yield e
         except Exception as e:     # surface anything unexpected in the chat instead of a dead stream
             yield sse({"t": "error", "v": f"{type(e).__name__}: {e}"})

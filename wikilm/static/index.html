@@ -8,6 +8,7 @@
 <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
 <style>
 :root{
+  color-scheme:light dark;
   --bg:#fff;--side:#f9f9f9;--side-hover:#ececec;--text:#0d0d0d;--muted:#6b6b6b;--border:#e5e5e5;
   --input:#f4f4f4;--bubble:#f4f4f4;--accent:#0d0d0d;--accent-fg:#fff;--code:#f6f6f6;--ok:#10a37f;--err:#d93025;
 }
@@ -76,6 +77,10 @@ details.step .dot{width:7px;height:7px;border-radius:50%;background:var(--muted)
 details.step.ok .dot{background:var(--ok)}details.step.err .dot{background:var(--err)}
 details.step.run .dot{animation:blink 1s infinite}
 details.step pre{background:var(--code);border-radius:8px;padding:8px 10px;margin:6px 0 2px;white-space:pre-wrap;word-break:break-word;font-size:12px;max-height:260px;overflow:auto}
+.qlink{font-size:12px;color:#3b82f6}
+details.results{margin:10px 0;font-size:14px}
+details.results summary{cursor:pointer;color:var(--muted)}
+details.results .md{max-height:420px;overflow:auto}
 
 /* gallery */
 .gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:10px;margin:10px 0}
@@ -127,10 +132,10 @@ details.step pre{background:var(--code);border-radius:8px;padding:8px 10px;margi
     <div id="empty">
       <h1>What do you want to know?</h1>
       <div class="starters">
-        <button>Which five rivers in Africa are the longest? Show a table.</button>
+        <button>Who was US president when the Eiffel Tower opened, and where did he study?</button>
         <button>How does CRISPR gene editing work, and who won the Nobel for it?</button>
         <button>Show me quality photos of the Taj Mahal at sunrise.</button>
-        <button>Compare the populations of Tokyo and Delhi over time.</button>
+        <button>Which universities educated the doctoral advisors of German-born physics laureates?</button>
       </div>
     </div>
     <div id="thread"></div>
@@ -148,7 +153,7 @@ details.step pre{background:var(--code);border-radius:8px;padding:8px 10px;margi
 const $ = s => document.querySelector(s);
 const ICON_SEND = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 19V5M5 12l7-7 7 7"/></svg>';
 const ICON_STOP = '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>';
-const LABELS = {find_property:"Looked up property", sparql_examples:"Checked SPARQL cookbook", search_wikidata:"Searched Wikidata", get_wikidata_entity:"Read Wikidata entity", run_sparql:"Ran SPARQL query",
+const LABELS = {query_wikidata:"Queried Wikidata", explore_wikidata:"Explored connections", wikipedia:"Read Wikipedia", find_property:"Looked up property", sparql_examples:"Checked SPARQL cookbook", search_wikidata:"Searched Wikidata", get_wikidata_entity:"Read Wikidata entity", run_sparql:"Ran SPARQL query",
   search_wikipedia:"Searched Wikipedia", get_wikipedia_page:"Read Wikipedia", search_commons:"Searched Commons",
   commons_file_details:"Read Commons file"};
 
@@ -157,7 +162,8 @@ DOMPurify.addHook("afterSanitizeAttributes", n => { if (n.tagName === "A") { n.t
 // gpt-oss sometimes writes browser-style citations: keep 【https://…】 as a link, drop ones like 【run_sparql†L1-L3】
 // images come only from the gallery (real Commons results); image markdown in the text may be invented
 const md = s => DOMPurify.sanitize(marked.parse((s || "").replace(/!\[[^\]]*\]\([^)]*\)/g, "")
-  .replace(/【\s*(https?:\/\/[^\s】]+)\s*】/g, " [source]($1)").replace(/【[^】]*】/g, "")));
+  .replace(/【\s*(https?:\/\/[^\s】]+)\s*】/g, " [source]($1)").replace(/【[^】]*】/g, "")
+  .replace(/(?<!\]) \((Q\d+)\)/g, " ([$1](https://www.wikidata.org/wiki/$1))")));
 
 let store = JSON.parse(localStorage.getItem("wikilm") || localStorage.getItem("wikichat") || "{}");   // id -> {id,title,updated,messages}
 let current = null, controller = null;
@@ -192,7 +198,7 @@ function renderThread() {
 function renderMessage(m) {
   const el = document.createElement("div");
   el.className = "msg " + m.role;
-  el.innerHTML = `<div class="avatar">W</div><div class="body"><div class="name">WikiLM</div><div class="steps"></div><div class="status"></div><div class="content"></div><div class="gallery"></div><div class="usage"></div></div>`;
+  el.innerHTML = `<div class="avatar">W</div><div class="body"><div class="name">WikiLM</div><div class="steps"></div><div class="status"></div><div class="content"></div><div class="full"></div><div class="gallery"></div><div class="usage"></div></div>`;
   updateMessage(el, m);
   return el;
 }
@@ -211,6 +217,13 @@ function updateMessage(el, m, streaming = false) {
     d.querySelector("span").textContent = (LABELS[s.name] || s.name) + (s.summary ? " · " + s.summary : "…");
     const a = s.args || {};
     d.querySelector("pre").textContent = typeof a === "string" ? a : a.query && s.name === "run_sparql" ? a.query : JSON.stringify(a, null, 2);
+    if (s.sparql) {
+      const q = document.createElement("pre"); q.textContent = s.sparql;
+      const link = document.createElement("a"); link.target = "_blank"; link.rel = "noopener"; link.className = "qlink";
+      link.textContent = "Open in Wikidata Query Service";
+      link.href = "https://query.wikidata.org/#" + encodeURIComponent(s.sparql.split("\n\n").pop());
+      d.append(q, link);
+    }
     steps.append(d);
   }
   el.querySelector(".status").textContent = [...(m.notes || []), streaming && m.status ? m.status : ""]
@@ -218,6 +231,10 @@ function updateMessage(el, m, streaming = false) {
   const u = m.usage, left = u && Object.entries(u.requests_left || {}).filter(([, n]) => n != null);
   el.querySelector(".usage").textContent = u ? `${u.model} · ${(u.tokens / 1000).toFixed(1)}k tokens` +
     (left.length ? " · requests left today: " + left.map(([k, n]) => `${k.split("/").pop()} ${n}`).join(", ") : "") : "";
+  const full = [...(m.steps || [])].reverse().find(s => s.table && s.table.rows.length);
+  const tb = el.querySelector(".full"); tb.innerHTML = "";
+  // small results are already in the answer; long ones are shown here in full
+  if (!streaming && full && full.table.rows.length > 10) tb.append(renderTable(full.table));
   const g = el.querySelector(".gallery"); g.innerHTML = "";
   const seen = new Set();
   for (const i of m.images || []) {
@@ -232,7 +249,7 @@ function updateMessage(el, m, streaming = false) {
       const tag = document.createElement("div"); tag.className = "media-tag"; tag.textContent = i.kind === "audio" ? "♪ Audio" : "▶ Video";
       img.replaceWith(tag);
     } else { img.src = i.thumb; img.alt = i.caption || i.title || i.file; img.onerror = () => img.remove(); }
-    card.querySelector("b").textContent = i.caption || i.title || i.file.replace(/^File:/, "").replace(/\.\w+$/, "");
+    card.querySelector("b").textContent = i.subject || i.caption || i.title || i.file.replace(/^File:/, "").replace(/\.\w+$/, "");
     card.querySelector(".by").textContent = (i.author ? i.author + " · " : "");
     const lic = card.querySelector(".lic"); lic.textContent = i.license || "See file page";
     lic.href = i.license_url || i.page;
@@ -240,6 +257,40 @@ function updateMessage(el, m, streaming = false) {
   }
   g.style.display = g.children.length ? "" : "none";
   return el;
+}
+
+function renderTable({columns, rows, total}) {
+  const d = document.createElement("details"); d.className = "results";
+  const s = document.createElement("summary");
+  s.textContent = `All results (${rows.length < total ? `first ${rows.length} of ${total}` : total})`;
+  const wrap = document.createElement("div"), t = document.createElement("table"); wrap.className = "md";
+  const head = t.createTHead().insertRow(), body = t.createTBody();
+  for (const c of columns) { const th = document.createElement("th"); th.textContent = c; head.append(th); }
+  for (const r of rows) {
+    const tr = body.insertRow();
+    for (const v of r) {
+      const td = tr.insertCell(); let at = 0;
+      for (const m of v.matchAll(/([^;]+?) \((Q\d+)\)/g)) {          // "Tokyo (Q1490)" becomes a link
+        const name = m[1].trimStart();
+        td.append(v.slice(at, m.index + m[1].length - name.length));
+        const a = document.createElement("a"); a.textContent = name; a.target = "_blank"; a.rel = "noopener";
+        a.href = "https://www.wikidata.org/wiki/" + m[2]; td.append(a); at = m.index + m[0].length;
+      }
+      td.append(v.slice(at));
+    }
+  }
+  wrap.append(t); d.append(s, wrap); return d;
+}
+
+// the last result table as column -> Q-IDs, so "these" in a follow-up means those items
+function previousItems(messages) {
+  const table = [...messages].reverse().flatMap(m => [...(m.steps || [])].reverse()).find(s => s.table?.rows.length)?.table;
+  const out = {};
+  table?.columns.slice(0, 12).forEach((c, i) => {
+    const ids = [...new Set(table.rows.flatMap(r => [...(r[i] || "").matchAll(/\((Q\d+)\)/g)].map(m => m[1])))];
+    if (ids.length) out[c.replace(/ \[.*\]$/, "")] = ids.slice(0, 500);
+  });
+  return out;
 }
 
 async function send(text) {
@@ -257,13 +308,14 @@ async function send(text) {
   const paint = (streaming = true) => { const stick = nearBottom(); updateMessage(el, reply, streaming); if (stick) $("#scroll").scrollTop = 1e9; };
   paint();
 
+  let stopped = false;
   controller = new AbortController(); setBusy(true);
   try {
     // entity IDs found in earlier answers ride along (hidden) so follow-ups needn't look them up again
     const history = current.messages.slice(0, -1).filter(m => m.content)
       .map(m => ({role: m.role, content: m.content + (m.memo ? `\n\n[Entities: ${m.memo}]` : "")}));
     const res = await fetch("/api/chat", {method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({messages: history.slice(-40)}), signal: controller.signal});
+      body: JSON.stringify({messages: history.slice(-40), previous: previousItems(current.messages.slice(0, -2))}), signal: controller.signal});
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || res.statusText);
     const reader = res.body.getReader(), dec = new TextDecoder(); let buf = "";
     for (;;) {
@@ -280,17 +332,17 @@ async function send(text) {
         else if (e.t === "memo") reply.memo = e.v;
         else if (e.t === "aside") { reply.notes = [...(reply.notes || []), reply.content.trim()]; reply.content = ""; }
         else if (e.t === "tool") reply.steps.push({id: e.id, name: e.name, args: e.args});
-        else if (e.t === "tool_done") Object.assign(reply.steps.find(s => s.id === e.id) || {}, {ok: e.ok, summary: e.summary});
+        else if (e.t === "tool_done") Object.assign(reply.steps.find(s => s.id === e.id) || {}, {ok: e.ok, summary: e.summary, sparql: e.sparql, table: e.table});
         else if (e.t === "images") reply.images.push(...e.items);
         else if (e.t === "error") reply.error = e.v;
         paint();
       }
     }
   } catch (err) {
-    if (err.name !== "AbortError") reply.error = String(err.message || err);
+    if (err.name === "AbortError") stopped = true; else reply.error = String(err.message || err);
   } finally {
     controller = null; setBusy(false);
-    if (!reply.content && !reply.error) reply.content = reply.steps.length ? "_Stopped._" : "";
+    if (!reply.content && !reply.error) reply.content = stopped ? "_Stopped._" : "_No answer came back. Please try again._";
     current.updated = Date.now(); save(); paint(false);
   }
 }
